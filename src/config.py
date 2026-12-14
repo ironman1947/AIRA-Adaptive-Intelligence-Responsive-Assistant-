@@ -51,6 +51,13 @@ AIRA_TTS_PROVIDER = os.getenv("AIRA_TTS_PROVIDER", "elevenlabs").lower()
 ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "")
 ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "EXAVITQu4vr4xnSDxMaL")
 ELEVENLABS_TTS_MODEL = os.getenv("ELEVENLABS_TTS_MODEL", "eleven_v4_turbo")
+AIRA_KOKORO_MODEL = os.getenv("AIRA_KOKORO_MODEL", "mlx-community/Kokoro-82M-bf16")
+AIRA_KOKORO_VOICE = os.getenv("AIRA_KOKORO_VOICE", "af_heart")
+try:
+    AIRA_KOKORO_SPEED = float(os.getenv("AIRA_KOKORO_SPEED", "1.0"))
+except ValueError:
+    AIRA_KOKORO_SPEED = 1.0
+AIRA_KOKORO_LANGUAGE = os.getenv("AIRA_KOKORO_LANGUAGE", "a")
 
 # ------------------------------------------------------------------------------
 # API Security & Authentication

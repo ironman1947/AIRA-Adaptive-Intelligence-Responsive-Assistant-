@@ -537,10 +537,17 @@ async def resolve_approval(req: ApprovalActionRequest):
 @app.get("/api/voice/config")
 async def get_voice_config():
     """Returns available voice synthesis voices, languages, and provider status."""
-    from src.voice.providers import ElevenLabsTextToSpeechProvider
+    from src.voice.providers import (
+        ElevenLabsTextToSpeechProvider,
+        KokoroTextToSpeechProvider,
+        MacOSTextToSpeechProvider,
+    )
     is_eleven = isinstance(voice_service.tts, ElevenLabsTextToSpeechProvider) and bool(voice_service.tts.api_key)
+    is_kokoro = isinstance(voice_service.tts, KokoroTextToSpeechProvider)
 
     voices = []
+    if is_kokoro:
+        voices.extend(KokoroTextToSpeechProvider.SUPPORTED_VOICES)
     if is_eleven:
         voices.extend([
             {"id": "EXAVITQu4vr4xnSDxMaL", "name": "Sarah (ElevenLabs Neural - Feminine Conversational)", "language": "en-US", "gender": "female", "provider": "elevenlabs"},
@@ -549,10 +556,24 @@ async def get_voice_config():
         ])
     voices.extend(get_available_macos_voices())
 
+    if is_kokoro:
+        current_provider = "kokoro"
+        default_voice = voice_service.tts.voice_id
+    elif is_eleven:
+        current_provider = "elevenlabs"
+        default_voice = "EXAVITQu4vr4xnSDxMaL"
+    elif isinstance(voice_service.tts, MacOSTextToSpeechProvider):
+        current_provider = "macos"
+        default_voice = "Samantha"
+    else:
+        current_provider = "fallback"
+        default_voice = "Samantha"
+
     return {
         "available_voices": voices,
-        "default_voice": "EXAVITQu4vr4xnSDxMaL" if is_eleven else "Samantha",
-        "current_provider": "elevenlabs" if is_eleven else "macos",
+        "default_voice": default_voice,
+        "current_provider": current_provider,
+        "tts_sample_rate": getattr(voice_service.tts, "sample_rate", 16000),
         "supported_languages": [
             {"code": "en", "name": "English", "locale": "en-US"},
             {"code": "hi", "name": "Hindi (हिंदी)", "locale": "hi-IN"},
@@ -660,17 +681,27 @@ async def synthesize_voice(req: VoiceSynthesizeRequest):
             resp_headers["X-Response-ID"] = req.request_id
 
         provider_used = getattr(voice_service.tts, "last_provider_used", "macos")
+        metrics = getattr(voice_service.tts, "last_metrics", {})
+        last_status = getattr(voice_service.tts, "last_status", {})
+        fallback_used = bool(last_status.get("fallback_used", False))
+
         resp_headers["X-TTS-Provider"] = provider_used
-        resp_headers["X-Generation-Status"] = "success" if provider_used == "elevenlabs" else "fallback"
+        resp_headers["X-Generation-Status"] = "success" if (provider_used in ("elevenlabs", "kokoro") and not fallback_used) else "fallback"
         resp_headers["X-Audio-Decoding"] = "valid_pcm16"
-        resp_headers["X-Voice-ID"] = getattr(voice_service.tts, "voice_id", "EXAVITQu4vr4xnSDxMaL")
-        resp_headers["X-Model-ID"] = getattr(voice_service.tts, "model_id", "eleven_v4_turbo")
+        resp_headers["X-Sample-Rate"] = str(audio_chunk.sample_rate)
+        resp_headers["X-Channels"] = str(audio_chunk.channels)
+
+        if fallback_used:
+            resp_headers["X-Voice-ID"] = str(metrics.get("voice_id", "Samantha"))
+            resp_headers["X-Model-ID"] = str(metrics.get("model_id", "macos_say"))
+        else:
+            resp_headers["X-Voice-ID"] = str(metrics.get("voice_id") or getattr(voice_service.tts, "voice_id", "Samantha"))
+            resp_headers["X-Model-ID"] = str(metrics.get("model_id") or getattr(voice_service.tts, "model_id", "macos_say"))
 
         if provider_used == "macos_say_fallback":
-            fallback_reason = getattr(voice_service.tts, "last_metrics", {}).get("fallback_reason") or "Neural synthesis failed"
-            resp_headers["X-Fallback-Warning"] = f"ElevenLabs neural TTS unavailable ({fallback_reason}); fell back to macOS speech engine."
+            fallback_reason = metrics.get("fallback_reason") or "Neural synthesis failed"
+            resp_headers["X-Fallback-Warning"] = f"Neural TTS unavailable ({fallback_reason}); fell back to macOS speech engine."
 
-        metrics = getattr(voice_service.tts, "last_metrics", {})
         if "ttfb_ms" in metrics:
             resp_headers["X-TTFB-Ms"] = str(metrics["ttfb_ms"])
         if "duration_ms" in metrics:
