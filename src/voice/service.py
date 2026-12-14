@@ -8,15 +8,23 @@ and privacy-aware provider dispatch.
 import os
 import re
 import hashlib
+import logging
+from collections import OrderedDict
 from typing import Optional, Dict, Any, Tuple
 from dotenv import load_dotenv
 load_dotenv()
+
+logger = logging.getLogger("aira.voice.service")
 
 from src.config import (
     AIRA_TTS_PROVIDER,
     ELEVENLABS_API_KEY,
     ELEVENLABS_VOICE_ID,
     ELEVENLABS_TTS_MODEL,
+    AIRA_KOKORO_MODEL,
+    AIRA_KOKORO_VOICE,
+    AIRA_KOKORO_SPEED,
+    AIRA_KOKORO_LANGUAGE,
 )
 
 from src.voice.interfaces import (
@@ -31,6 +39,7 @@ from src.voice.providers import (
     FasterWhisperSTTProvider,
     MacOSTextToSpeechProvider,
     ElevenLabsTextToSpeechProvider,
+    KokoroTextToSpeechProvider,
     FallbackTTSProvider,
 )
 
@@ -90,24 +99,52 @@ class VoiceService:
         except Exception:
             self.remote_stt = self.local_stt
 
-        # TTS Provider: ElevenLabs Neural TTS if configured, else native macOS say or fallback
-        tts_pref = (AIRA_TTS_PROVIDER or os.getenv("AIRA_TTS_PROVIDER", "elevenlabs")).lower()
-        api_key = ELEVENLABS_API_KEY or os.getenv("ELEVENLABS_API_KEY", "")
+        # TTS Provider: Kokoro (local MLX) or ElevenLabs Neural TTS if configured, else macOS say or fallback
+        tts_pref = (os.getenv("AIRA_TTS_PROVIDER") or AIRA_TTS_PROVIDER or "elevenlabs").strip().lower()
+        api_key = (os.getenv("ELEVENLABS_API_KEY") or ELEVENLABS_API_KEY or "").strip()
         if tts_provider:
             self.tts = tts_provider
+        elif tts_pref == "kokoro":
+            if KokoroTextToSpeechProvider.is_available():
+                try:
+                    speed_env = os.getenv("AIRA_KOKORO_SPEED")
+                    kokoro_speed = float(speed_env) if speed_env is not None else AIRA_KOKORO_SPEED
+                except ValueError:
+                    kokoro_speed = AIRA_KOKORO_SPEED
+                try:
+                    self.tts = KokoroTextToSpeechProvider(
+                        model_id=os.getenv("AIRA_KOKORO_MODEL") or AIRA_KOKORO_MODEL,
+                        voice_id=os.getenv("AIRA_KOKORO_VOICE") or AIRA_KOKORO_VOICE,
+                        speed=kokoro_speed,
+                        lang_code=os.getenv("AIRA_KOKORO_LANGUAGE") or AIRA_KOKORO_LANGUAGE,
+                    )
+                except Exception as exc:
+                    msg = f"Kokoro initialization failed ({exc}); falling back."
+                    logger.warning("[VoiceService] %s", msg)
+                    print(f"⚠️ [VoiceService] {msg}")
+                    self.tts = MacOSTextToSpeechProvider() if os.path.exists("/usr/bin/say") else FallbackTTSProvider()
+            else:
+                msg = (
+                    "AIRA_TTS_PROVIDER=kokoro requested, but Kokoro MLX-Audio dependencies "
+                    "are unavailable on this platform/environment; falling back."
+                )
+                logger.warning("[VoiceService] %s", msg)
+                print(f"⚠️ [VoiceService] {msg}")
+                self.tts = MacOSTextToSpeechProvider() if os.path.exists("/usr/bin/say") else FallbackTTSProvider()
         elif tts_pref == "elevenlabs" and api_key:
             self.tts = ElevenLabsTextToSpeechProvider(
                 api_key=api_key,
-                voice_id=ELEVENLABS_VOICE_ID or os.getenv("ELEVENLABS_VOICE_ID"),
-                model_id=ELEVENLABS_TTS_MODEL or os.getenv("ELEVENLABS_TTS_MODEL"),
+                voice_id=os.getenv("ELEVENLABS_VOICE_ID") or ELEVENLABS_VOICE_ID,
+                model_id=os.getenv("ELEVENLABS_TTS_MODEL") or ELEVENLABS_TTS_MODEL,
             )
         elif os.path.exists("/usr/bin/say"):
             self.tts = MacOSTextToSpeechProvider()
         else:
             self.tts = FallbackTTSProvider()
 
-        # In-memory audio cache: hash(text + voice) -> bytes
-        self._tts_cache: Dict[str, bytes] = {}
+        # Bounded in-memory audio cache: cache_key -> AudioChunk (preserves sample rate & metadata)
+        self._tts_cache: "OrderedDict[str, AudioChunk]" = OrderedDict()
+        self._max_tts_cache_entries: int = 64
 
     async def transcribe_audio_bytes(
         self,
@@ -133,6 +170,19 @@ class VoiceService:
             print(f"⚠️ [VoiceService] Remote STT failed ({e}); falling back to local Whisper...")
             return await self.local_stt.transcribe(audio_chunk, language=language)
 
+    def _build_tts_cache_key(self, spoken_text: str, voice_style: Optional[str]) -> str:
+        """Builds a cache key scoped to provider, model, voice, speed, language, and text."""
+        provider_name = type(self.tts).__name__
+        model_id = getattr(self.tts, "model_id", "")
+        if hasattr(self.tts, "_resolve_voice"):
+            effective_voice = self.tts._resolve_voice(voice_style)
+        else:
+            effective_voice = voice_style or getattr(self.tts, "voice_id", None) or getattr(self.tts, "default_voice", "")
+        speed = getattr(self.tts, "speed", getattr(self.tts, "rate", ""))
+        lang_code = getattr(self.tts, "lang_code", "")
+        raw_key = f"{provider_name}:{model_id}:{effective_voice}:{speed}:{lang_code}:{spoken_text}"
+        return hashlib.md5(raw_key.encode()).hexdigest()
+
     async def synthesize_speech(
         self,
         text: str,
@@ -142,15 +192,42 @@ class VoiceService:
         """Synthesizes text into spoken audio, using conversational text cleanup and caching."""
         spoken_text = clean_text_for_speech(text)
         if not spoken_text:
-            return AudioChunk(data=b"", sample_rate=16000)
+            return AudioChunk(
+                data=b"",
+                sample_rate=getattr(self.tts, "sample_rate", 16000),
+                channels=1,
+                format="wav",
+            )
 
-        cache_key = hashlib.md5(f"{spoken_text}:{voice_style}".encode()).hexdigest()
+        cache_key = self._build_tts_cache_key(spoken_text, voice_style)
         if cache_key in self._tts_cache:
-            return AudioChunk(data=self._tts_cache[cache_key], sample_rate=16000, channels=1, format="wav")
+            self._tts_cache.move_to_end(cache_key)
+            cached_entry = self._tts_cache[cache_key]
+            cached_chunk = cached_entry["chunk"]
+            if hasattr(self.tts, "last_provider_used") and cached_entry.get("provider_used") is not None:
+                self.tts.last_provider_used = cached_entry["provider_used"]
+            if hasattr(self.tts, "last_metrics") and cached_entry.get("metrics") is not None:
+                self.tts.last_metrics = dict(cached_entry["metrics"])
+            if hasattr(self.tts, "last_status") and cached_entry.get("status") is not None:
+                self.tts.last_status = dict(cached_entry["status"])
+            return AudioChunk(
+                data=cached_chunk.data,
+                sample_rate=cached_chunk.sample_rate,
+                channels=cached_chunk.channels,
+                format=cached_chunk.format,
+            )
 
         audio_chunk = await self.tts.synthesize(spoken_text, voice_style=voice_style)
-        if audio_chunk.data:
-            self._tts_cache[cache_key] = audio_chunk.data
+        fallback_used = bool(getattr(self.tts, "last_status", {}).get("fallback_used", False))
+        if audio_chunk.data and not fallback_used:
+            self._tts_cache[cache_key] = {
+                "chunk": audio_chunk,
+                "provider_used": getattr(self.tts, "last_provider_used", None),
+                "metrics": dict(getattr(self.tts, "last_metrics", {})),
+                "status": dict(getattr(self.tts, "last_status", {})),
+            }
+            while len(self._tts_cache) > self._max_tts_cache_entries:
+                self._tts_cache.popitem(last=False)
 
         return audio_chunk
 

@@ -15,6 +15,8 @@ from .providers import (
     GoogleSpeechRecognitionSTTProvider,
     FasterWhisperSTTProvider,
     MacOSTextToSpeechProvider,
+    ElevenLabsTextToSpeechProvider,
+    KokoroTextToSpeechProvider,
     FallbackTTSProvider,
     get_available_macos_voices,
 )
@@ -38,6 +40,8 @@ __all__ = [
     "GoogleSpeechRecognitionSTTProvider",
     "FasterWhisperSTTProvider",
     "MacOSTextToSpeechProvider",
+    "ElevenLabsTextToSpeechProvider",
+    "KokoroTextToSpeechProvider",
     "FallbackTTSProvider",
     "get_available_macos_voices",
     "VoiceService",

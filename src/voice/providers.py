@@ -8,16 +8,23 @@ Provides:
 """
 
 import os
+import sys
 import ssl
 import time
 import json
 import base64
+import logging
+import platform
 import tempfile
+import threading
 import subprocess
 import asyncio
+import importlib.util
 import httpx
 from pathlib import Path
 from typing import Optional, Dict, Any, List, AsyncGenerator
+
+logger = logging.getLogger("aira.voice.providers")
 
 import certifi
 
@@ -923,3 +930,257 @@ def get_available_macos_voices() -> List[Dict[str, str]]:
     except Exception:
         pass
     return default_voices
+
+
+class KokoroTextToSpeechProvider(TextToSpeechProvider):
+    """Local offline neural speech synthesis using Kokoro-82M via MLX-Audio on Apple Silicon.
+
+    Features:
+    - Lazy, thread-safe single-instance model loading from local Hugging Face cache.
+    - Pure offline synthesis (local_files_only=True; never triggers model downloads).
+    - Native 24,000 Hz mono float32 waveform output converted to 16-bit PCM WAV.
+    - Thread-offloaded inference serialized via lock to keep asyncio responsive.
+    - Transparent fallback to macOS `say` or FallbackTTSProvider on runtime failure.
+    """
+
+    DEFAULT_MODEL_ID = "mlx-community/Kokoro-82M-bf16"
+    DEFAULT_VOICE_ID = "af_heart"
+    DEFAULT_LANGUAGE = "a"
+    DEFAULT_SPEED = 1.0
+    DEFAULT_SAMPLE_RATE = 24000
+
+    SUPPORTED_VOICES: List[Dict[str, str]] = [
+        {
+            "id": "af_heart",
+            "name": "Heart (Kokoro Local Neural - Warm Conversational)",
+            "language": "en-US",
+            "gender": "female",
+            "provider": "kokoro",
+        },
+        {
+            "id": "af_sarah",
+            "name": "Sarah (Kokoro Local Neural - Clear Conversational)",
+            "language": "en-US",
+            "gender": "female",
+            "provider": "kokoro",
+        },
+        {
+            "id": "af_bella",
+            "name": "Bella (Kokoro Local Neural - Expressive)",
+            "language": "en-US",
+            "gender": "female",
+            "provider": "kokoro",
+        },
+        {
+            "id": "af_nova",
+            "name": "Nova (Kokoro Local Neural - Soft Calm)",
+            "language": "en-US",
+            "gender": "female",
+            "provider": "kokoro",
+        },
+    ]
+
+    def __init__(
+        self,
+        model_id: Optional[str] = None,
+        voice_id: Optional[str] = None,
+        speed: Optional[float] = None,
+        lang_code: Optional[str] = None,
+        fallback_provider: Optional[TextToSpeechProvider] = None,
+    ):
+        self.model_id = model_id or os.getenv("AIRA_KOKORO_MODEL") or self.DEFAULT_MODEL_ID
+        self.voice_id = voice_id or os.getenv("AIRA_KOKORO_VOICE") or self.DEFAULT_VOICE_ID
+        if speed is not None:
+            self.speed = float(speed)
+        else:
+            try:
+                self.speed = float(os.getenv("AIRA_KOKORO_SPEED", str(self.DEFAULT_SPEED)))
+            except ValueError:
+                self.speed = self.DEFAULT_SPEED
+        self.lang_code = lang_code or os.getenv("AIRA_KOKORO_LANGUAGE") or self.DEFAULT_LANGUAGE
+        self.sample_rate = self.DEFAULT_SAMPLE_RATE
+
+        self.fallback_provider = fallback_provider or (
+            MacOSTextToSpeechProvider() if os.path.exists("/usr/bin/say") else FallbackTTSProvider()
+        )
+        self._model: Optional[Any] = None
+        self._inference_lock = threading.Lock()
+        self.last_provider_used: str = "kokoro"
+        self.last_metrics: Dict[str, Any] = {}
+        self.last_status: Dict[str, Any] = {
+            "generation_status": "initialized",
+            "decoding_status": "ready",
+            "playback_status": "idle",
+            "fallback_used": False,
+        }
+
+    @classmethod
+    def is_available(cls) -> bool:
+        """Checks whether Apple Silicon MLX-Audio and Misaki Kokoro dependencies are installed."""
+        if sys.platform != "darwin" or platform.machine() != "arm64":
+            return False
+        for mod_name in ("mlx", "mlx_audio", "misaki"):
+            try:
+                if importlib.util.find_spec(mod_name) is None:
+                    return False
+            except Exception:
+                return False
+        return True
+
+    def is_ready(self) -> bool:
+        return self.is_available()
+
+    def _resolve_local_model_path(self) -> Path:
+        """Resolves a local directory or cached Hugging Face snapshot strictly offline."""
+        candidate = Path(self.model_id).expanduser()
+        if candidate.exists():
+            return candidate
+        from huggingface_hub import snapshot_download
+        try:
+            from mlx_audio.utils import DEFAULT_ALLOW_PATTERNS as allow_patterns
+        except Exception:
+            allow_patterns = ["*.json", "*.safetensors"]
+
+        snapshot_dir = snapshot_download(
+            self.model_id,
+            allow_patterns=allow_patterns,
+            local_files_only=True,
+        )
+        return Path(snapshot_dir)
+
+    def _load_kokoro_model(self) -> Any:
+        """Loads the Kokoro MLX model from local cache without network access."""
+        local_model_path = self._resolve_local_model_path()
+        from mlx_audio.tts.utils import load_model
+
+        return load_model(local_model_path, model_type="kokoro")
+
+    def _ensure_model(self) -> Any:
+        """Lazily initializes and caches the single reusable Kokoro model instance."""
+        if self._model is None:
+            t0 = time.perf_counter()
+            self._model = self._load_kokoro_model()
+            model_sr = getattr(self._model, "sample_rate", None)
+            if model_sr:
+                self.sample_rate = int(model_sr)
+            load_ms = round((time.perf_counter() - t0) * 1000, 1)
+            logger.info(
+                "[Kokoro TTS] Loaded model '%s' in %sms (sample_rate=%sHz)",
+                self.model_id,
+                load_ms,
+                self.sample_rate,
+            )
+        return self._model
+
+    def _resolve_voice(self, voice_style: Optional[str]) -> str:
+        """Maps unset or legacy default voice IDs to the configured Kokoro voice."""
+        if not voice_style or voice_style in ("Samantha", "EXAVITQu4vr4xnSDxMaL"):
+            return self.voice_id
+        return voice_style
+
+    def _synthesize_sync(self, text: str, voice_style: Optional[str] = None) -> AudioChunk:
+        """Executes blocking Kokoro inference synchronously under the inference lock."""
+        import numpy as np
+
+        voice = self._resolve_voice(voice_style)
+        start_time = time.perf_counter()
+
+        with self._inference_lock:
+            model = self._ensure_model()
+            chunks: List[np.ndarray] = []
+            sample_rate = int(getattr(model, "sample_rate", self.sample_rate) or self.DEFAULT_SAMPLE_RATE)
+
+            for result in model.generate(
+                text=text,
+                voice=voice,
+                speed=self.speed,
+                lang_code=self.lang_code,
+            ):
+                audio_arr = getattr(result, "audio", None)
+                if audio_arr is None:
+                    continue
+                if hasattr(audio_arr, "dtype") and "bfloat16" in str(audio_arr.dtype):
+                    import mlx.core as mx
+
+                    audio_arr = audio_arr.astype(mx.float32)
+                chunk_np = np.asarray(audio_arr, dtype=np.float32).reshape(-1)
+                if chunk_np.size > 0:
+                    chunks.append(chunk_np)
+                res_sr = getattr(result, "sample_rate", None)
+                if res_sr:
+                    sample_rate = int(res_sr)
+
+        if not chunks:
+            raise RuntimeError("Kokoro generation produced zero audio samples.")
+
+        waveform = np.concatenate(chunks, axis=0)
+        if not np.isfinite(waveform).all():
+            raise RuntimeError("Kokoro generated non-finite (NaN/Inf) audio samples.")
+
+        pcm_int16 = (np.clip(waveform, -1.0, 1.0) * 32767.0).astype("<i2")
+        pcm_bytes = pcm_int16.tobytes()
+        wav_bytes = pcm_to_wav_bytes(pcm_bytes, sample_rate=sample_rate)
+
+        duration_ms = round((time.perf_counter() - start_time) * 1000, 1)
+        audio_duration_sec = round(len(waveform) / float(sample_rate), 3)
+
+        self.sample_rate = sample_rate
+        self.last_provider_used = "kokoro"
+        self.last_metrics = {
+            "provider": "kokoro",
+            "model_id": self.model_id,
+            "voice_id": voice,
+            "lang_code": self.lang_code,
+            "speed": self.speed,
+            "duration_ms": duration_ms,
+            "audio_duration_sec": audio_duration_sec,
+            "bytes": len(pcm_bytes),
+            "sample_rate": sample_rate,
+            "channels": 1,
+            "encoding": "pcm_s16le",
+        }
+        self.last_status = {
+            "generation_status": "success",
+            "decoding_status": "valid_pcm16",
+            "playback_status": "ready",
+            "fallback_used": False,
+        }
+        return AudioChunk(data=wav_bytes, sample_rate=sample_rate, channels=1, format="wav")
+
+    async def synthesize(self, text: str, voice_style: Optional[str] = None) -> AudioChunk:
+        """Synthesizes text into a mono 24 kHz 16-bit PCM WAV AudioChunk via Kokoro."""
+        clean_text = text.strip()
+        if not clean_text:
+            return AudioChunk(data=b"", sample_rate=self.sample_rate, channels=1, format="wav")
+
+        try:
+            return await asyncio.to_thread(self._synthesize_sync, clean_text, voice_style)
+        except Exception as err:
+            reason = str(err)
+            logger.warning("[Kokoro TTS] Synthesis failed (%s); falling back.", reason)
+            print(f"⚠️ [Kokoro TTS] Local synthesis failed ({reason}); invoking visible fallback.")
+            is_macos_fallback = isinstance(self.fallback_provider, MacOSTextToSpeechProvider)
+            fallback_provider_name = "macos_say_fallback" if is_macos_fallback else "fallback_tts"
+            fallback_voice = getattr(self.fallback_provider, "default_voice", "fallback")
+            fallback_model = "macos_say" if is_macos_fallback else "fallback_tts"
+
+            self.last_provider_used = fallback_provider_name
+            self.last_status = {
+                "generation_status": "failed",
+                "decoding_status": "n/a",
+                "playback_status": "fallback_invoked",
+                "fallback_reason": reason,
+                "fallback_used": True,
+            }
+            self.last_metrics = {
+                "provider": fallback_provider_name,
+                "voice_id": fallback_voice,
+                "model_id": fallback_model,
+                "fallback_reason": reason,
+            }
+            return await self.fallback_provider.synthesize(clean_text, voice_style=None)
+
+    def stop_all_speech(self) -> None:
+        """Interrupts any active fallback playback processes."""
+        if hasattr(self.fallback_provider, "stop_all_speech"):
+            self.fallback_provider.stop_all_speech()
